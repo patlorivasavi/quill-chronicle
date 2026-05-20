@@ -112,7 +112,6 @@ function PostPage() {
         </Link>
         {canEdit && (
           <div className="flex gap-2">
-            <Button asChild size="sm" variant="outline"><Link to="/edit/$slug" params={{ slug: post.slug }}><Pencil className="h-4 w-4" /></Link></Button>
             <Button size="sm" variant="outline" onClick={deletePost}><Trash2 className="h-4 w-4" /></Button>
           </div>
         )}
