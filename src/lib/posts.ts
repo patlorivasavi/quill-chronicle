@@ -1,27 +1,65 @@
 import { supabase } from "@/integrations/supabase/client";
 import type { BlogCardData } from "@/components/blog/BlogCard";
 
-const LIST_SELECT = `
-  id, slug, title, excerpt, cover_url, read_time, created_at, tags, featured,
-  author:profiles!posts_author_id_fkey(username, full_name, avatar_url),
-  category:categories(name, slug)
-` as const;
+export type SortMode = "latest" | "popular" | "liked";
 
-type Row = Omit<BlogCardData, "author" | "category"> & {
+type PostRow = {
+  id: string;
+  slug: string;
+  title: string;
+  excerpt: string | null;
+  cover_url: string | null;
+  read_time: number;
+  created_at: string;
+  tags: string[] | null;
+  author_id: string;
+  category_id: string | null;
   featured?: boolean;
-  author: BlogCardData["author"] | { username: string; full_name: string | null; avatar_url: string | null }[] | null;
-  category: BlogCardData["category"] | { name: string; slug: string }[] | null;
 };
 
-function normalize(rows: Row[] | null): BlogCardData[] {
-  return (rows ?? []).map((r) => ({
-    ...r,
-    author: Array.isArray(r.author) ? r.author[0] ?? null : r.author,
-    category: Array.isArray(r.category) ? r.category[0] ?? null : r.category,
-  })) as BlogCardData[];
-}
+async function attachRelations(rows: PostRow[]): Promise<BlogCardData[]> {
+  if (rows.length === 0) return [];
+  const authorIds = [...new Set(rows.map((r) => r.author_id))];
+  const categoryIds = [...new Set(rows.map((r) => r.category_id).filter(Boolean))] as string[];
+  const postIds = rows.map((r) => r.id);
 
-export type SortMode = "latest" | "popular" | "liked";
+  const [{ data: authors }, { data: cats }, { data: likes }, { data: comments }] = await Promise.all([
+    supabase.from("profiles").select("id, username, full_name, avatar_url").in("id", authorIds),
+    categoryIds.length
+      ? supabase.from("categories").select("id, name, slug").in("id", categoryIds)
+      : Promise.resolve({ data: [] as { id: string; name: string; slug: string }[] }),
+    supabase.from("post_likes").select("post_id").in("post_id", postIds),
+    supabase.from("comments").select("post_id").in("post_id", postIds),
+  ]);
+
+  const authorMap = new Map(authors?.map((a) => [a.id, a]) ?? []);
+  const catMap = new Map(cats?.map((c) => [c.id, c]) ?? []);
+  const likeCount = new Map<string, number>();
+  likes?.forEach((l) => likeCount.set(l.post_id, (likeCount.get(l.post_id) ?? 0) + 1));
+  const commentCount = new Map<string, number>();
+  comments?.forEach((c) => commentCount.set(c.post_id, (commentCount.get(c.post_id) ?? 0) + 1));
+
+  return rows.map((r) => {
+    const author = authorMap.get(r.author_id);
+    const cat = r.category_id ? catMap.get(r.category_id) : null;
+    return {
+      id: r.id,
+      slug: r.slug,
+      title: r.title,
+      excerpt: r.excerpt,
+      cover_url: r.cover_url,
+      read_time: r.read_time,
+      created_at: r.created_at,
+      tags: r.tags,
+      author: author
+        ? { username: author.username, full_name: author.full_name, avatar_url: author.avatar_url }
+        : null,
+      category: cat ? { name: cat.name, slug: cat.slug } : null,
+      like_count: likeCount.get(r.id) ?? 0,
+      comment_count: commentCount.get(r.id) ?? 0,
+    };
+  });
+}
 
 export async function listPosts(opts: {
   search?: string;
@@ -37,7 +75,7 @@ export async function listPosts(opts: {
 
   let q = supabase
     .from("posts")
-    .select(LIST_SELECT, { count: "exact" })
+    .select("id, slug, title, excerpt, cover_url, read_time, created_at, tags, author_id, category_id, featured, view_count", { count: "exact" })
     .eq("published", true);
 
   if (featuredOnly) q = q.eq("featured", true);
@@ -57,41 +95,28 @@ export async function listPosts(opts: {
   const { data, count, error } = await q;
   if (error) throw error;
 
-  const posts = normalize(data as Row[] | null);
-
-  // attach like + comment counts (lightweight)
-  const ids = posts.map((p) => p.id);
-  if (ids.length) {
-    const [{ data: likes }, { data: comments }] = await Promise.all([
-      supabase.from("post_likes").select("post_id").in("post_id", ids),
-      supabase.from("comments").select("post_id").in("post_id", ids),
-    ]);
-    const likeCount = new Map<string, number>();
-    likes?.forEach((l) => likeCount.set(l.post_id, (likeCount.get(l.post_id) ?? 0) + 1));
-    const commentCount = new Map<string, number>();
-    comments?.forEach((c) => commentCount.set(c.post_id, (commentCount.get(c.post_id) ?? 0) + 1));
-    posts.forEach((p) => {
-      p.like_count = likeCount.get(p.id) ?? 0;
-      p.comment_count = commentCount.get(p.id) ?? 0;
-    });
-    if (sort === "liked") posts.sort((a, b) => (b.like_count ?? 0) - (a.like_count ?? 0));
-  }
-
+  const posts = await attachRelations((data ?? []) as PostRow[]);
+  if (sort === "liked") posts.sort((a, b) => (b.like_count ?? 0) - (a.like_count ?? 0));
   return { posts, count: count ?? 0 };
 }
 
 export async function getPostBySlug(slug: string) {
-  const { data, error } = await supabase
+  const { data: post, error } = await supabase
     .from("posts")
-    .select(`
-      *,
-      author:profiles!posts_author_id_fkey(id, username, full_name, avatar_url, bio),
-      category:categories(name, slug)
-    `)
+    .select("*")
     .eq("slug", slug)
     .maybeSingle();
   if (error) throw error;
-  return data;
+  if (!post) return null;
+
+  const [{ data: author }, { data: category }] = await Promise.all([
+    supabase.from("profiles").select("id, username, full_name, avatar_url, bio").eq("id", post.author_id).maybeSingle(),
+    post.category_id
+      ? supabase.from("categories").select("id, name, slug").eq("id", post.category_id).maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
+
+  return { ...post, author, category };
 }
 
 export async function incrementView(postId: string) {
@@ -99,4 +124,9 @@ export async function incrementView(postId: string) {
   if (data) {
     await supabase.from("posts").update({ view_count: (data.view_count ?? 0) + 1 }).eq("id", postId);
   }
+}
+
+export async function getCategories() {
+  const { data } = await supabase.from("categories").select("id, name, slug").order("name");
+  return data ?? [];
 }
